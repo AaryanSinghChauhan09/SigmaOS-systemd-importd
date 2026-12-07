@@ -1,164 +1,104 @@
-//! SigmaOS-systemd-importd — CLI over the persistent importd store.
-//!
-//! Commands:
-//!   importd add <id> <name> [kind] [detail]
-//!   importd list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_SYSTEMD_IMPORTD_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/systemd-importd.db`.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-importd — disk image inspection & import planning.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use systemd_importd::{Event, Importd, SystemdImportd};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-systemd-importd: {msg}");
-    ExitCode::FAILURE
-}
+use systemd_importd as lib;
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-systemd-importd [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 importd add <id> <name> [kind] [detail]\n\
-         \x20 importd list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
+    eprintln!("usage: sigmaos-importd <cmd> [args]");
+    eprintln!("  detect <image>            detect image format");
+    eprintln!("  entries <tar>             list tar entries");
+    eprintln!("  check <tar>               verify tar path safety");
+    eprintln!("  plan <image> <target>     suggest import action");
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SYSTEMD_IMPORTD_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/systemd-importd.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/systemd-importd.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("systemd-importd.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
+fn fmt_format(f: &lib::ImageFormat) -> String {
+    match f {
+        lib::ImageFormat::Tar => "tar".into(),
+        lib::ImageFormat::TarCompressed(c) => format!("tar+{}", c.cmd()),
+        lib::ImageFormat::Cpio => "cpio".into(),
+        lib::ImageFormat::CpioCompressed(c) => format!("cpio+{}", c.cmd()),
+        lib::ImageFormat::RawDisk => "raw-disk".into(),
+        lib::ImageFormat::Filesystem => "filesystem".into(),
+        lib::ImageFormat::Unknown => "unknown".into(),
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match SystemdImportd::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "importd" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_importd(Importd {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match args[1].as_str() {
+        "detect" if args.len() == 3 => match lib::detect_format(Path::new(&args[2])) {
+            Ok(f) => {
+                println!("{}", fmt_format(&f));
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.importds() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
             }
-            _ => usage(),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "entries" if args.len() == 3 => match lib::read_tar(Path::new(&args[2])) {
+            Ok(entries) => {
+                for e in entries {
+                    let kind = if e.is_dir() {
+                        "dir"
+                    } else if e.typeflag == b'2' {
+                        "link"
+                    } else {
+                        "file"
+                    };
+                    let flag = if e.unsafe_path { " !UNSAFE" } else { "" };
+                    println!(
+                        "{kind:5} {size:10} {mode:4o} {name}{flag}",
+                        kind = kind,
+                        size = e.size,
+                        mode = e.mode,
+                        name = e.name,
+                        flag = flag
+                    );
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
             }
-            _ => usage(),
         },
-        "stats" => {
-            println!("importds: {}", store.importd_count());
-            println!("events: {}", store.event_count());
-        }
+        "check" if args.len() == 3 => match lib::read_tar(Path::new(&args[2])) {
+            Ok(entries) => {
+                let problems = lib::check_tar_safety(&entries);
+                if problems.is_empty() {
+                    println!("safe: {} entries", entries.len());
+                    ExitCode::SUCCESS
+                } else {
+                    for p in problems {
+                        eprintln!("{p}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "plan" if args.len() == 4 => match lib::detect_format(Path::new(&args[2])) {
+            Ok(f) => {
+                let action = lib::suggest_action(&f, Path::new(&args[3]));
+                println!("format: {}", fmt_format(&f));
+                println!("action: {action:?}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

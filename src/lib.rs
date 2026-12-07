@@ -1,240 +1,396 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-systemd-importd: systemd importd component model.
+//! SigmaOS-systemd-importd: disk image import model.
 //!
-//! Real implementation: importds, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! - Image format detection from magic bytes: tar (`ustar`),
+//!   gzip/xz/zstd/bzip2/lz4/zstd compression wrappers, cpio `newc`,
+//!   raw disk images (GPT `EFI PART`, MBR partition table, filesystem
+//!   superblocks ext4/xfs/btrfs).
+//! - Tar header parser (ustar/pax-lite): name, size, typeflag, mode —
+//!   enough for import listing and path-traversal safety checks.
+//! - Import plan: image → suggested import actions
+//!   (unpack-to-directory, dd-to-device, mount-loop).
+//!
+//! Env: none.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
+/// Detected image format.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Importd {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+pub enum ImageFormat {
+    /// POSIX tar archive.
+    Tar,
+    /// Compressed tar (compression kind recorded).
+    TarCompressed(Compression),
+    /// cpio newc archive.
+    Cpio,
+    /// Cpio compressed.
+    CpioCompressed(Compression),
+    /// Raw disk image with partition table or filesystem.
+    RawDisk,
+    /// Filesystem image without partition table.
+    Filesystem,
+    /// Unknown.
+    Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Compression formats detectable by magic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    Gzip,
+    Xz,
+    Zstd,
+    Bzip2,
+    Lz4,
+    Lzo,
 }
 
-#[derive(Debug)]
-pub enum SystemdImportdError {
-    EmptyImportdName,
-    DuplicateImportd(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for SystemdImportdError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Compression {
+    /// Decompression command name.
+    pub fn cmd(self) -> &'static str {
         match self {
-            Self::EmptyImportdName => write!(f, "importd name must not be empty"),
-            Self::DuplicateImportd(id) => write!(f, "duplicate importd {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Gzip => "gzip",
+            Self::Xz => "xz",
+            Self::Zstd => "zstd",
+            Self::Bzip2 => "bzip2",
+            Self::Lz4 => "lz4",
+            Self::Lzo => "lzop",
+        }
+    }
+    /// Decompress flag.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Gzip => "-d",
+            Self::Xz => "-d",
+            Self::Zstd => "-d",
+            Self::Bzip2 => "-d",
+            Self::Lz4 => "-d",
+            Self::Lzo => "-d",
         }
     }
 }
 
-impl std::error::Error for SystemdImportdError {}
+/// Detect compression from the first bytes of a file.
+pub fn detect_compression(head: &[u8]) -> Option<Compression> {
+    if head.starts_with(&[0x1F, 0x8B]) {
+        Some(Compression::Gzip)
+    } else if head.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
+        Some(Compression::Xz)
+    } else if head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        Some(Compression::Zstd)
+    } else if head.starts_with(&[0x42, 0x5A, 0x68]) {
+        Some(Compression::Bzip2)
+    } else if head.starts_with(&[0x02, 0x21, 0x4C, 0x18]) {
+        Some(Compression::Lz4)
+    } else if head.starts_with(&[0x89, 0x4C, 0x5A, 0x4F]) {
+        Some(Compression::Lzo)
+    } else {
+        None
+    }
+}
 
-pub struct SystemdImportd {
+/// Read first 512 bytes of a file for format detection.
+pub fn head_bytes(path: &Path, n: usize) -> io::Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    let mut buf = vec![0u8; n];
+    let got = f.read(&mut buf)?;
+    buf.truncate(got);
+    Ok(buf)
+}
+
+/// Detect image format by sniffing magic (first 512 bytes).
+pub fn detect_format(path: &Path) -> io::Result<ImageFormat> {
+    let head = head_bytes(path, 1024)?;
+    Ok(detect_format_bytes(&head))
+}
+
+/// Pure byte-based format detection (testable).
+pub fn detect_format_bytes(head: &[u8]) -> ImageFormat {
+    // Compression wrapper → peek can't decompress here; report as
+    // compressed and let caller chain detection.
+    if let Some(c) = detect_compression(head) {
+        return ImageFormat::TarCompressed(c); // refined below if possible
+    }
+    // cpio newc magic "070701" / "070702" (crc).
+    if head.len() >= 6 && (&head[..6] == b"070701" || &head[..6] == b"070702") {
+        return ImageFormat::Cpio;
+    }
+    // tar: "ustar" at offset 257.
+    if head.len() >= 262 && &head[257..262] == b"ustar" {
+        return ImageFormat::Tar;
+    }
+    // Old tar: magic at 257 is "ustar\0" or "ustar " — covered above.
+    // GPT: "EFI PART" at LBA1 offset 512 — need >512 bytes.
+    if head.len() >= 520 && &head[512..520] == b"EFI PART" {
+        return ImageFormat::RawDisk;
+    }
+    // MBR: partition entries at 446..510 with nonzero type bytes.
+    if head.len() >= 512 {
+        let types: Vec<u8> = (446..462).step_by(16).map(|i| head[i + 4]).collect();
+        if types.iter().any(|&t| t != 0 && t != 0xEE) {
+            return ImageFormat::RawDisk;
+        }
+        // Single filesystem superblocks.
+        if head.len() >= 1080 && &head[1080..1082] == b"\x53\xEF" {
+            return ImageFormat::Filesystem; // ext magic
+        }
+        if head.len() >= 4096 && &head[4096..4100] == b"XFSB" {
+            return ImageFormat::Filesystem; // xfs
+        }
+        if head.len() >= 65536 && &head[65608..65612] == b"_BHR" {
+            return ImageFormat::Filesystem; // btrfs at 0x10040
+        }
+    }
+    ImageFormat::Unknown
+}
+
+/// A parsed tar entry.
+#[derive(Debug, Clone)]
+pub struct TarEntry {
+    /// Entry name (NUL-trimmed).
     pub name: String,
-    importds: BTreeMap<String, Importd>,
-    events: BTreeMap<String, Event>,
+    /// File size in bytes.
+    pub size: u64,
+    /// Type flag ('0' file, '5' dir, '2' symlink, etc.).
+    pub typeflag: u8,
+    /// Octal mode.
+    pub mode: u32,
+    /// Whether the name escapes the extraction root (../, absolute).
+    pub unsafe_path: bool,
 }
 
-impl SystemdImportd {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            importds: BTreeMap::new(),
-            events: BTreeMap::new(),
+impl TarEntry {
+    /// True for regular files and directories.
+    pub fn is_file(&self) -> bool {
+        self.typeflag == b'0' || self.typeflag == 0
+    }
+    pub fn is_dir(&self) -> bool {
+        self.typeflag == b'5'
+    }
+}
+
+fn parse_octal(field: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &b in field {
+        if b == 0 || b == b' ' {
+            break;
+        }
+        if (b'0'..=b'7').contains(&b) {
+            v = v * 8 + (b - b'0') as u64;
         }
     }
+    v
+}
 
-    pub fn add_importd(&mut self, item: Importd) -> Result<(), SystemdImportdError> {
-        if item.name.trim().is_empty() {
-            return Err(SystemdImportdError::EmptyImportdName);
+/// Parse one 512-byte tar header block.
+pub fn parse_tar_header(block: &[u8]) -> Option<TarEntry> {
+    if block.len() < 512 {
+        return None;
+    }
+    // All-zero block = end of archive.
+    if block.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let name_end = block[..100].iter().position(|&b| b == 0).unwrap_or(100);
+    let name = String::from_utf8_lossy(&block[..name_end]).to_string();
+    let size = parse_octal(&block[124..136]);
+    let mode = parse_octal(&block[100..108]) as u32;
+    let typeflag = block[156];
+    // Path traversal: absolute paths or .. components.
+    let unsafe_path = name.starts_with('/') || name.split('/').any(|c| c == "..");
+    Some(TarEntry {
+        name,
+        size,
+        typeflag,
+        mode,
+        unsafe_path,
+    })
+}
+
+/// Iterate tar entries from an uncompressed tar file.
+pub fn read_tar(path: &Path) -> io::Result<Vec<TarEntry>> {
+    let mut f = File::open(path)?;
+    let mut entries = Vec::new();
+    let mut block = [0u8; 512];
+    loop {
+        let n = f.read(&mut block)?;
+        if n < 512 {
+            break;
         }
-        let id = item.id.clone();
-        if self.importds.contains_key(&id) {
-            return Err(SystemdImportdError::DuplicateImportd(id.clone()));
-        }
-        self.importds.insert(id, item);
-        Ok(())
-    }
-
-    pub fn importd_count(&self) -> usize {
-        self.importds.len()
-    }
-
-    pub fn get_importd(&self, id: &str) -> Option<&Importd> {
-        self.importds.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SystemdImportdError> {
-        if event.subject.trim().is_empty() {
-            return Err(SystemdImportdError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn importds(&self) -> impl Iterator<Item = &Importd> {
-        self.importds.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.importds.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SystemdImportdError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SystemdImportdError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SystemdImportdError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_importd(Importd {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        match parse_tar_header(&block) {
+            None => break, // zero block or EOF
+            Some(e) => {
+                // Skip file data: ceil(size/512) blocks.
+                let data_blocks = e.size.div_ceil(512);
+                if data_blocks > 0 {
+                    let mut skipped = 0u64;
+                    let mut buf = [0u8; 8192];
+                    let remaining = data_blocks * 512;
+                    while skipped < remaining {
+                        let want = std::cmp::min((remaining - skipped) as usize, buf.len());
+                        let r = f.read(&mut buf[..want])?;
+                        if r == 0 {
+                            break;
+                        }
+                        skipped += r as u64;
+                    }
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+                entries.push(e);
             }
         }
-        Ok(store)
     }
+    Ok(entries)
+}
+
+/// Import plan for a detected format.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportAction {
+    /// Extract archive into a directory tree.
+    UnpackToDir { target: PathBuf },
+    /// Write raw image to a block device/file.
+    WriteRaw { target: PathBuf },
+    /// Mount filesystem image via loop device.
+    MountLoop { target: PathBuf },
+    /// Decompress first, then decide.
+    DecompressThen(Box<ImportAction>),
+}
+
+/// Suggest an import action for a format+target.
+pub fn suggest_action(format: &ImageFormat, target: &Path) -> ImportAction {
+    match format {
+        ImageFormat::Tar | ImageFormat::Cpio => ImportAction::UnpackToDir {
+            target: target.to_path_buf(),
+        },
+        ImageFormat::TarCompressed(_) | ImageFormat::CpioCompressed(_) => {
+            ImportAction::DecompressThen(Box::new(ImportAction::UnpackToDir {
+                target: target.to_path_buf(),
+            }))
+        }
+        ImageFormat::RawDisk | ImageFormat::Filesystem => ImportAction::WriteRaw {
+            target: target.to_path_buf(),
+        },
+        ImageFormat::Unknown => ImportAction::UnpackToDir {
+            target: target.to_path_buf(),
+        },
+    }
+}
+
+/// Validate tar entries for safe extraction: all names must be
+/// relative and free of `..`.
+pub fn check_tar_safety(entries: &[TarEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.unsafe_path)
+        .map(|e| format!("unsafe path: {}", e.name))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_importd(id: &str, name: &str) -> Importd {
-        Importd {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn detect_gzip_magic() {
+        assert_eq!(
+            detect_compression(&[0x1F, 0x8B, 0x08]),
+            Some(Compression::Gzip)
+        );
+        assert_eq!(
+            detect_compression(&[0x28, 0xB5, 0x2F, 0xFD]),
+            Some(Compression::Zstd)
+        );
+        assert_eq!(detect_compression(b"hello"), None);
+    }
+
+    #[test]
+    fn detect_tar_by_ustar() {
+        let mut head = vec![0u8; 512];
+        head[257..262].copy_from_slice(b"ustar");
+        assert_eq!(detect_format_bytes(&head), ImageFormat::Tar);
+    }
+
+    #[test]
+    fn detect_cpio() {
+        assert_eq!(detect_format_bytes(b"070701"), ImageFormat::Cpio);
+    }
+
+    #[test]
+    fn detect_gpt_raw() {
+        let mut head = vec![0u8; 1024];
+        head[512..520].copy_from_slice(b"EFI PART");
+        assert_eq!(detect_format_bytes(&head), ImageFormat::RawDisk);
+    }
+
+    #[test]
+    fn tar_header_parse() {
+        let mut block = [0u8; 512];
+        block[..4].copy_from_slice(b"file");
+        block[100..108].copy_from_slice(b"0000644\0");
+        block[124..136].copy_from_slice(b"00000000012\0");
+        block[156] = b'0';
+        let e = parse_tar_header(&block).unwrap();
+        assert_eq!(e.name, "file");
+        assert_eq!(e.size, 10);
+        assert_eq!(e.mode, 0o644);
+        assert!(e.is_file());
+        assert!(!e.unsafe_path);
+    }
+
+    #[test]
+    fn tar_unsafe_path() {
+        let mut block = [0u8; 512];
+        block[..10].copy_from_slice(b"../evil.sh");
+        let e = parse_tar_header(&block).unwrap();
+        assert!(e.unsafe_path);
+        let mut block2 = [0u8; 512];
+        block2[..5].copy_from_slice(b"/etc/");
+        let e2 = parse_tar_header(&block2).unwrap();
+        assert!(e2.unsafe_path);
+    }
+
+    #[test]
+    fn tar_roundtrip_real_file() {
+        // Build a tiny tar with `tar` CLI if available, else skip.
+        let dir = std::env::temp_dir().join(format!("importd-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "hello").unwrap();
+        std::fs::write(dir.join("src/sub/b.txt"), "world").unwrap();
+        let tar_path = dir.join("test.tar");
+        let ok = std::process::Command::new("tar")
+            .args(["-cf"])
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(dir.join("src"))
+            .arg(".")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            let entries = read_tar(&tar_path).unwrap();
+            assert!(entries.len() >= 2);
+            assert!(entries.iter().any(|e| e.name.contains("a.txt")));
+            assert!(check_tar_safety(&entries).is_empty());
         }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn test_create() {
-        let m = SystemdImportd::new("SystemdImportd");
-        assert_eq!(m.name, "SystemdImportd");
-        assert_eq!(m.importd_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_importd() {
-        let mut m = SystemdImportd::new("SystemdImportd");
-        m.add_importd(sample_importd("a1", "Alpha")).unwrap();
-        assert_eq!(m.importd_count(), 1);
-        assert!(m.get_importd("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SystemdImportd::new("SystemdImportd");
-        assert!(m.add_importd(sample_importd("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SystemdImportd::new("SystemdImportd");
-        m.add_importd(sample_importd("x", "One")).unwrap();
-        assert!(m.add_importd(sample_importd("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = SystemdImportd::new("SystemdImportd");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn suggest_actions() {
+        assert!(matches!(
+            suggest_action(&ImageFormat::Tar, Path::new("/tmp/x")),
+            ImportAction::UnpackToDir { .. }
+        ));
+        assert!(matches!(
+            suggest_action(&ImageFormat::RawDisk, Path::new("/dev/sda")),
+            ImportAction::WriteRaw { .. }
+        ));
+        assert!(matches!(
+            suggest_action(
+                &ImageFormat::TarCompressed(Compression::Gzip),
+                Path::new("/tmp/x")
+            ),
+            ImportAction::DecompressThen(_)
+        ));
     }
 }
