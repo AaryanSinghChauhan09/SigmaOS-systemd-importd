@@ -1,6 +1,6 @@
 [package]
-name = "SigmaOS-systemd-importd"
-version = "0.1.0"
+name = "sigmaos-systemd-importd"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "SigmaOS systemd-importd component - init_system"
@@ -8,3 +8,18 @@ description = "SigmaOS systemd-importd component - init_system"
 [lib]
 name = "systemd_importd"
 path = "src/lib.rs"
+
+[[bin]]
+name = "sigmaos-importd"
+path = "src/main.rs"
+
+[dependencies]
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+serde_json = "1"

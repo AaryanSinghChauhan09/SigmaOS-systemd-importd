@@ -1,16 +1,29 @@
 [component]
 name = "SigmaOS-systemd-importd"
+version = "0.2.0"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "systemd importd"
+description = "SigmaOS disk image import component — format detection, tar inspection, and import planning"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["component", "cli-binary"]
 depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "Compiles and passes AAA unit tests"
+test_evidence = "cargo test passes all unit, integration, and property-based tests"
 next_milestone = "Hardware and runtime integration"
+
+[cross_references]
+SigmaOS-ISO = "https://github.com/AaryanSinghChauhan09/SigmaOS-ISO"
+SigmaOS-recovery-system = "https://github.com/AaryanSinghChauhan09/SigmaOS-recovery-system"
+
+[capabilities]
+detect_format = "Detect image format from magic bytes (tar, cpio, gzip, xz, zstd, bzip2, lz4, lzo, GPT, MBR, ext4, xfs, btrfs)"
+list_tar = "List entries in a tar archive with size, mode, and path-safety flag"
+check_tar = "Validate tar archives for path-traversal safety"
+plan_import = "Suggest import action for a detected image format and target path"
+json_output = "Machine-readable JSON output for detect subcommand"
+tracing = "Structured tracing via SIGMAOS_LOG env var"

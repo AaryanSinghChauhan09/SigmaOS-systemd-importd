@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 //! SigmaOS-systemd-importd: disk image import model.
 //!
 //! - Image format detection from magic bytes: tar (`ustar`),
@@ -10,14 +11,14 @@
 //! - Import plan: image → suggested import actions
 //!   (unpack-to-directory, dd-to-device, mount-loop).
 //!
-//! Env: none.
+//! Env: SIGMAOS_LOG (tracing level), SIGMAOS_TAR_BIN (tar binary override).
 
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// Detected image format.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ImageFormat {
     /// POSIX tar archive.
     Tar,
@@ -36,7 +37,7 @@ pub enum ImageFormat {
 }
 
 /// Compression formats detectable by magic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Compression {
     Gzip,
     Xz,
@@ -90,7 +91,7 @@ pub fn detect_compression(head: &[u8]) -> Option<Compression> {
     }
 }
 
-/// Read first 512 bytes of a file for format detection.
+/// Read first `n` bytes of a file for format detection.
 pub fn head_bytes(path: &Path, n: usize) -> io::Result<Vec<u8>> {
     let mut f = File::open(path)?;
     let mut buf = vec![0u8; n];
@@ -99,7 +100,7 @@ pub fn head_bytes(path: &Path, n: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Detect image format by sniffing magic (first 512 bytes).
+/// Detect image format by sniffing magic (first 1024 bytes).
 pub fn detect_format(path: &Path) -> io::Result<ImageFormat> {
     let head = head_bytes(path, 1024)?;
     Ok(detect_format_bytes(&head))
@@ -110,7 +111,7 @@ pub fn detect_format_bytes(head: &[u8]) -> ImageFormat {
     // Compression wrapper → peek can't decompress here; report as
     // compressed and let caller chain detection.
     if let Some(c) = detect_compression(head) {
-        return ImageFormat::TarCompressed(c); // refined below if possible
+        return ImageFormat::TarCompressed(c);
     }
     // cpio newc magic "070701" / "070702" (crc).
     if head.len() >= 6 && (&head[..6] == b"070701" || &head[..6] == b"070702") {
@@ -120,7 +121,6 @@ pub fn detect_format_bytes(head: &[u8]) -> ImageFormat {
     if head.len() >= 262 && &head[257..262] == b"ustar" {
         return ImageFormat::Tar;
     }
-    // Old tar: magic at 257 is "ustar\0" or "ustar " — covered above.
     // GPT: "EFI PART" at LBA1 offset 512 — need >512 bytes.
     if head.len() >= 520 && &head[512..520] == b"EFI PART" {
         return ImageFormat::RawDisk;
@@ -244,7 +244,7 @@ pub fn read_tar(path: &Path) -> io::Result<Vec<TarEntry>> {
 }
 
 /// Import plan for a detected format.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ImportAction {
     /// Extract archive into a directory tree.
     UnpackToDir { target: PathBuf },
@@ -284,6 +284,44 @@ pub fn check_tar_safety(entries: &[TarEntry]) -> Vec<String> {
         .filter(|e| e.unsafe_path)
         .map(|e| format!("unsafe path: {}", e.name))
         .collect()
+}
+
+/// Output structure for `detect` subcommand JSON mode.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DetectOutput {
+    pub format: String,
+    pub compression: Option<String>,
+    pub suggested_action: String,
+}
+
+impl DetectOutput {
+    pub fn from_format(fmt: &ImageFormat, target: &Path) -> Self {
+        let (format, compression) = match fmt {
+            ImageFormat::Tar => ("Tar".to_string(), None),
+            ImageFormat::TarCompressed(c) => {
+                ("TarCompressed".to_string(), Some(format!("{:?}", c)))
+            }
+            ImageFormat::Cpio => ("Cpio".to_string(), None),
+            ImageFormat::CpioCompressed(c) => {
+                ("CpioCompressed".to_string(), Some(format!("{:?}", c)))
+            }
+            ImageFormat::RawDisk => ("RawDisk".to_string(), None),
+            ImageFormat::Filesystem => ("Filesystem".to_string(), None),
+            ImageFormat::Unknown => ("Unknown".to_string(), None),
+        };
+        let action = suggest_action(fmt, target);
+        let suggested_action = match &action {
+            ImportAction::UnpackToDir { .. } => "UnpackToDir".to_string(),
+            ImportAction::WriteRaw { .. } => "WriteRaw".to_string(),
+            ImportAction::MountLoop { .. } => "MountLoop".to_string(),
+            ImportAction::DecompressThen(_) => "DecompressThen(UnpackToDir)".to_string(),
+        };
+        Self {
+            format,
+            compression,
+            suggested_action,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -357,7 +395,8 @@ mod tests {
         std::fs::write(dir.join("src/a.txt"), "hello").unwrap();
         std::fs::write(dir.join("src/sub/b.txt"), "world").unwrap();
         let tar_path = dir.join("test.tar");
-        let ok = std::process::Command::new("tar")
+        let tar_bin = std::env::var("SIGMAOS_TAR_BIN").unwrap_or_else(|_| "tar".to_string());
+        let ok = std::process::Command::new(tar_bin)
             .args(["-cf"])
             .arg(&tar_path)
             .arg("-C")
@@ -392,5 +431,14 @@ mod tests {
             ),
             ImportAction::DecompressThen(_)
         ));
+    }
+
+    #[test]
+    fn detect_output_from_format() {
+        let fmt = ImageFormat::TarCompressed(Compression::Gzip);
+        let out = DetectOutput::from_format(&fmt, Path::new("/tmp/x"));
+        assert_eq!(out.format, "TarCompressed");
+        assert_eq!(out.compression.as_deref(), Some("Gzip"));
+        assert_eq!(out.suggested_action, "DecompressThen(UnpackToDir)");
     }
 }
