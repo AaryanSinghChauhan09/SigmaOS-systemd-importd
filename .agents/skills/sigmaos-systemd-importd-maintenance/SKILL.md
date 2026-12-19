@@ -1,6 +1,6 @@
 ---
 name: sigmaos-systemd-importd-maintenance
-description: Maintain SigmaOS-systemd-importd (system): SigmaOS disk image import component — format detection, tar inspection, and import planning
+description: "Maintain SigmaOS-systemd-importd (system): SigmaOS disk image import component — format detection, tar inspection, and import planning"
 ---
 
 # SigmaOS-systemd-importd Maintenance & Parity Skill
