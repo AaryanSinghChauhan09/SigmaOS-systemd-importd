@@ -1,10 +1,18 @@
-// Integration test for SigmaOS-systemd-importd
-// Verifies the crate builds and links as a dependency.
-#![allow(unused_imports)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 
-use systemd_importd as _;
+use systemd_importd::{detect_compression, Compression};
 
 #[test]
-fn crate_links_and_runs() {
-    assert_eq!(2 + 2, 4);
+fn detect_compression_identifies_gzip_and_zstd_magic() {
+    // Arrange & Act & Assert
+    assert_eq!(
+        detect_compression(&[0x1f, 0x8b, 0x08, 0x00]),
+        Some(Compression::Gzip)
+    );
+    assert_eq!(
+        detect_compression(&[0x28, 0xb5, 0x2f, 0xfd]),
+        Some(Compression::Zstd)
+    );
+    assert_eq!(detect_compression(&[0x00, 0x01, 0x02, 0x03]), None);
 }
