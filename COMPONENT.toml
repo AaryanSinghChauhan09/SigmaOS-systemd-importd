@@ -8,7 +8,7 @@ description = "SigmaOS disk image import component — format detection, tar ins
 upstream = []
 
 [contract]
-provides = ["component", "cli-binary"]
+provides = ["sigmaos-systemd-importd", "cli-binary"]
 depends_on = []
 
 [maturity]
