@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-systemd-importd
 - **Description:** SigmaOS disk image import component — format detection, tar inspection, and import planning
-- **Implementation:** Rust crate — 2 source file(s), ~647 LOC
+- **Implementation:** Rust — 5 source file(s), ~957 LOC + 1 shell script(s), ~77 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3
-- **Last commit:** docs(wiki): remove stray .bak migration artifacts (2026-12-20)
+- **Last commit:** docs(skill): fill maintenance status fields from STATUS.md (2026-12-21)
 - **Working tree:** clean
 
 ## Connection status
