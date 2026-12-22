@@ -4,7 +4,7 @@ SigmaOS disk image import component — format detection, tar inspection, and im
 
 ## Component contract
 
-- **Provides:** component, cli-binary
+- **Provides:** `sigmaos-systemd-importd`, `cli-binary`
 - **Maturity:** Implemented
 - **Language:** rust
 
