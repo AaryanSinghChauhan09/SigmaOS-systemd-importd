@@ -10,6 +10,9 @@ env:
   CARGO_TERM_COLOR: always
   SIGMAOS_TAR_BIN: tar
 
+permissions:
+  contents: read
+
 jobs:
   fmt:
     name: Format check
