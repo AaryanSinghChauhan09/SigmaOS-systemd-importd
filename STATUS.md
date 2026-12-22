@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** systemd importd
+- **Description:** SigmaOS disk image import component — format detection, tar inspection, and import planning
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-systemd-importd` · Version `0.1.0` · Kind `init_system` · Category `Init System`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
