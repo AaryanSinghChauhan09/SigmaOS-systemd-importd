@@ -3,7 +3,7 @@ name = "sigmaos-systemd-importd"
 version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS systemd-importd component - init_system"
+description = "SigmaOS disk image import component — format detection, tar inspection, and import planning"
 
 [lib]
 name = "systemd_importd"
