@@ -80,4 +80,4 @@ cargo fmt --check
 ## See Also
 
 - [SigmaOS-ISO](https://github.com/AaryanSinghChauhan09/SigmaOS-ISO)
-- [SigmaOS-recovery-system](https://github.com/AaryanSinghChauhan09/SigmaOS-recovery-system)
+- [SigmaOS-recovery-system](https://github.com/AaryanSinghChauhan09/SigmaOS-recovery-system) — SigmaOS system recovery and rollback system
