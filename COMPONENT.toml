@@ -5,6 +5,7 @@ tier = 2
 stability = "beta"
 language = "rust"
 description = "SigmaOS disk image import component — format detection, tar inspection, and import planning"
+license = "GPL-3.0-or-later"
 upstream = []
 
 [contract]
