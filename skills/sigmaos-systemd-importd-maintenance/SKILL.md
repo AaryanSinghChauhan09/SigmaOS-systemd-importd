@@ -20,7 +20,7 @@ Use this skill whenever modifying `SigmaOS-systemd-importd` code, tests, manifes
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
 | **Tier** | Tier 2 |
-| **Provides** | "component", "cli-binary" |
+| **Provides** | "sigmaos-systemd-importd", "cli-binary" |
 | **Depends on** | None declared |
 
 ## 2. Current Status
