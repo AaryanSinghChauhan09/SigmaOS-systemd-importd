@@ -7,12 +7,12 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-systemd-importd
-- **Description:** SigmaOS disk image import component — format detection, tar inspection, and import planning
+- **Description:** Disk image import component — format detection, tar inspection, and import planning
 - **Implementation:** Rust — 5 source file(s), ~957 LOC + 1 shell script(s), ~78 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3
-- **Last commit:** fix: define root before repo_of so check resolves deps under set -u (2026-12-22)
-- **Working tree:** clean
+- **Last commit:** chore: declare GPL-3.0-or-later license in manifest (2026-12-23)
+- **Working tree:** 5 uncommitted change(s)
 
 ## Connection status
 
