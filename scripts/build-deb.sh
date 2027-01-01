@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: SigmaOS disk image import component — format detection, tar inspection, and import planning
- SigmaOS disk image import component — format detection, tar inspection, and import planning
+ SigmaOS component: SigmaOS disk image import component — format detection, tar inspection, and import planning
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
