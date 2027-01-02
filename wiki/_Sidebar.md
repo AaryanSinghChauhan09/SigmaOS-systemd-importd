@@ -4,6 +4,7 @@
 - [Architecture](Architecture.md) — Architecture
 - [Changelog](Changelog.md) — Changelog
 - [Development](Development.md) — Development
+- [Development-Plan](Development-Plan.md) — SigmaOS-systemd-importd — Development Plan
 - [Format-Detection](Format-Detection.md) — Format Detection
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-SigmaOS-systemd-importd — Regression Matrix
 - [SIGMAOS-SYSTEMD-IMPORTD_Wiki](SIGMAOS-SYSTEMD-IMPORTD_Wiki.md) — SigmaOS-SigmaOS-systemd-importd Component Wiki
